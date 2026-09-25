@@ -1,0 +1,323 @@
+== Native Image Reachability Metadata
+
+Quarkus 4 migrates from legacy GraalVM JSON config files to the unified `reachability-metadata.json` format. The change is as opaque to users as possible with some caveats below.
+
+=== For Application Developers
+
+==== Property Changes
+
+The deprecated `quarkus.native.resources.excludes` property has been removed. Resource inclusion now uses the https://www.graalvm.org/latest/reference-manual/native-image/metadata/[reachability-metadata.json] format exclusively. Only globs are accepted, don't use regexps.
+
+=== For Extension Developers
+
+==== Legacy JSON Files Removed
+
+The following legacy JSON config files generated in your runner jar are **no longer** supported. Instead of having these five separate files:
+
+----
+META-INF/native-image/jni-config.json
+META-INF/native-image/proxy-config.json
+META-INF/native-image/reflect-config.json
+META-INF/native-image/resource-config.json
+META-INF/native-image/serialization-config.json
+----
+
+Quarkus 4 generates categorized reachability-metadata files:
+
+----
+META-INF/native-image/foreign/reachability-metadata.json
+META-INF/native-image/jni/reachability-metadata.json
+META-INF/native-image/lambda/reachability-metadata.json
+META-INF/native-image/proxy/reachability-metadata.json
+META-INF/native-image/reflect/reachability-metadata.json
+META-INF/native-image/resource/reachability-metadata.json
+----
+
+If your extension provides legacy JSON files in `META-INF/native-image/<groupId>/<artifactId>/`, migrate to `reachability-metadata.json`. See https://github.com/graalvm/graalvm-community-jdk25u/blob/master/docs/reference-manual/native-image/assets/reachability-metadata-schema-v1.2.0.json[schema], and https://www.graalvm.org/latest/reference-manual/native-image/metadata/[docs]. Useful places to see what Quarkus generates and why are these integration-tests whose runner jars you can examine: `awt`, `native-image-annotations`, `hibernate-orm-panache`.
+
+==== Key Breaking Changes
+
+**1. Resource Exclusion No Longer Supported**
+
+[source,json]
+----
+// BEFORE (no longer works)
+{
+  "resources": {
+    "includes": [{"pattern": ".*\\.properties"}],
+    "excludes": [{"pattern": "secret\\.properties"}]  // removed
+  }
+}
+----
+
+[source,json]
+----
+// AFTER (only inclusion possible)
+{
+  "resources": [
+    {"glob": "application.properties"},
+    {"glob": "config/*.properties"}
+    // No exclude, use precise globs instead.
+  ]
+}
+----
+
+**Workaround:** Use precise glob patterns that match only the resources you need.
+
+**2. Regular Expressions Replaced by Glob Patterns**
+
+[source,json]
+----
+// BEFORE (regex patterns)
+{
+  "resources": {
+    "includes": [
+      {"pattern": ".*\\.properties"},        // regex, does not work now
+      {"pattern": "config/[^/]+/.*\\.xml"}   // regex, does not work now
+    ]
+  }
+}
+----
+
+[source,json]
+----
+// AFTER (glob patterns)
+{
+  "resources": [
+    {"glob": "**/*.properties"},         // starting with globstar, possible yet discouraged
+    {"glob": "config/*/settings/*.xml"}  // nested wildcards
+  ]
+}
+----
+
+**Glob Pattern Rules:**
+
+- `+*+` matches any characters at one level (`+file*.txt+` matches `file1.txt`, not `dir/file1.txt`)
+- `+**+` matches at any level (`+config/**/*.txt+` matches `config/a.txt`, `config/dir/a.txt`, `config/dir/sub/a.txt`)
+
+**WARNING:** Avoid patterns beginning with `+**+` as they are overly generic and force GraalVM to scan the entire classpath. GraalVM will display this warning during the build:
+
+----
+Warning: Pattern: **/*.properties contains ** without previous literal. This pattern is too generic
+and therefore can match many resources.
+Please make the pattern more specific by adding non-generic level before ** level.
+----
+
+Use a more specific pattern with a literal prefix instead, e.g., `+config/**/*.properties+` instead of `+**/*.properties+`.
+
+**Resources from JDK Modules**
+
+To include resources from a specific JDK module (e.g., i18n files from `java.desktop`), use the `module()` method:
+
+[source,java]
+----
+@BuildStep(onlyIf = NativeOrNativeSourcesBuild.class)
+void resources(BuildProducer<NativeImageResourcePatternsBuildItem> resourcePatterns) {
+    resourcePatterns.produce(NativeImageResourcePatternsBuildItem.builder()
+            .module("java.desktop") // Target JDK module
+            .includeGlobs(
+                    "com/sun/imageio/plugins/*/iio-plugin*.properties", // Exception strings
+                    "sun/java2d/cmm/profiles/*.pf") // Default colour profiles
+            .build());
+}
+----
+
+This generates:
+
+[source,json]
+----
+{
+  "resources": [
+    {
+      "module": "java.desktop",
+      "glob": "com/sun/imageio/plugins/*/iio-plugin*.properties"
+    },
+    {
+      "module": "java.desktop",
+      "glob": "sun/java2d/cmm/profiles/*.pf"
+    }
+  ]
+}
+----
+
+**3. Query Methods Removed - Everything is Included**
+
+[source,json]
+----
+// BEFORE (granular control)
+{
+  "name": "com.example.MyClass",
+  "queryAllDeclaredMethods": true,      // removed
+  "queryAllPublicMethods": true,        // removed
+  "queryAllDeclaredConstructors": true  // removed
+}
+----
+
+[source,json]
+----
+// AFTER (inclusion only)
+{
+  "reflection": [
+    {
+      "type": "com.example.MyClass",
+      "allDeclaredMethods": true,     // includes for reflection
+      "allPublicMethods": true,       // includes for reflection
+      "allDeclaredConstructors": true // includes for reflection
+    }
+  ]
+}
+----
+
+The `+query*+` fields allowed querying class structure without registering elements for reflection. The new format **registers everything you specify** for reflective access. GraalVM's dead code elimination removes unused registrations at build time. The size of images will slightly increase for edge cases, but it will not blow up.
+
+This mirrors the behavior of `native-image --future-defaults=complete-reflection-types`.
+
+**4. Lambda Serialization Registration**
+
+Lambda serialization metadata registration changed significantly in Quarkus 4, affecting both application developers and extension developers.
+
+**For Application Developers:**
+
+[source,java]
+----
+// BEFORE (Quarkus 3.x - lambdaCapturingTypes attribute)
+@RegisterForReflection(
+    lambdaCapturingTypes = "java.util.Comparator",
+    targets = { SerializedLambda.class, SerializableDoubleFunction.class },
+    serialization = true
+)
+public class ResourceLambda {
+    public Class<?> getLambdaFuncClass(Integer n) {
+        SerializableDoubleFunction func = new SerializableDoubleFunction(n);
+        Comparator<Integer> comp = Comparator.comparingDouble(func); // lambda here
+        // ... serialization code
+    }
+}
+----
+
+Generated `META-INF/native-image/serialization-config.json`:
+
+[source,json]
+----
+{
+  "types": [...],
+  "lambdaCapturingTypes": [
+    {"name": "java.util.Comparator"}
+  ]
+}
+----
+
+[source,java]
+----
+// AFTER (Quarkus 4 - lambdaDescriptors attribute)
+@RegisterForReflection(
+    targets = { SerializedLambda.class },
+    serialization = true,
+    lambdaDescriptors = {
+        @LambdaDescriptor(
+            declaringClass = ProperLambdaHolder.class,
+            declaringMethod = "getLambda",
+            parameterTypes = {},
+            interfaces = { Function.class }
+        )
+    }
+)
+public class ProperLambdaHolder {
+    public static Function<String, String> getLambda() {
+        return (Function<String, String> & Serializable) s -> s + "_PROPER";
+    }
+}
+----
+
+Generates `META-INF/native-image/lambda/reachability-metadata.json`:
+
+[source,json]
+----
+{
+  "reflection": [
+    {
+      "type": "io.quarkus.it.nat.annotation.ProperLambdaHolder",
+      "methods": [{
+        "name": "$deserializeLambda$",
+        "parameterTypes": ["java.lang.invoke.SerializedLambda"]
+      }]
+    },
+    {
+      "type": {
+        "lambda": {
+          "declaringClass": "io.quarkus.it.nat.annotation.ProperLambdaHolder",
+          "declaringMethod": {
+            "name": "getLambda",
+            "parameterTypes": []
+          },
+          "interfaces": ["java.util.function.Function", "java.io.Serializable"]
+        }
+      },
+      "allDeclaredFields": true,
+      "allDeclaredMethods": true
+    }
+  ]
+}
+----
+
+**For Extension Developers:**
+
+Extension developers can now register lambda metadata programmatically using `LambdaReflectionBuildItem` in build steps.
+
+[source,java]
+----
+@BuildStep
+void registerConfigInstanceBuilderLambdas(
+        CombinedIndexBuildItem combinedIndex,
+        List<GeneratedConfigClassBuildItem> generatedConfigClasses,
+        BuildProducer<LambdaReflectionBuildItem> lambdaReflection) {
+    lambdaReflection.produce(LambdaReflectionBuildItem.builder(
+            "com.example.ConfigUser",         // declaring class
+            "createConfigAccessor"             // declaring method
+        )
+        .parameterTypes("java.lang.String")    // method parameter types
+        .interfaces("java.util.function.Function") // lambda interfaces
+        .build());
+}
+----
+
+Pertinent to extensions that generate code with serializable lambdas, e.g. SmallRye Config `ConfigInstanceBuilder.forInterface()`.
+
+**5. Declaring Class Inclusion Behavior**
+
+In the legacy format, registering a method for reflection **did not** register its declaring class. In the new format, **registering methods/fields on a class implicitly registers the class itself** for reflection.
+
+[source,json]
+----
+// BEFORE (class NOT registered automatically)
+{
+  "name": "com.example.MyClass",
+  "methods": [{"name": "getValue", "parameterTypes": []}]
+  // Class com.example.MyClass itself NOT registered for Class.forName
+}
+----
+
+[source,json]
+----
+// AFTER (class IS registered automatically)
+{
+  "reflection": [
+    {
+      "type": "com.example.MyClass",
+      "methods": [{"name": "getValue", "parameterTypes": []}]
+      // Class com.example.MyClass IS registered for Class.forName
+    }
+  ]
+}
+----
+
+This aligns with the `--future-defaults=complete-reflection-types` behavior.
+
+==== Examples
+
+See `integration-tests/native-image-annotations` for complete working examples:
+
+- Lambda serialization: `ConfigInstanceBuilder.forInterface()`
+- Glob patterns: `**/*.myfiles`, `config/*/settings/*.properties`
+- Reflection scenarios, what gets included in the image.
+
